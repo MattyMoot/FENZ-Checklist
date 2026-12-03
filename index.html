@@ -96,6 +96,10 @@ textarea{min-height:80px;resize:vertical}
 .badge.done{background:var(--ok-bg);color:var(--ok)}
 .minibar{height:5px;background:#e6e8ec;border-radius:3px;margin-top:10px;overflow:hidden}
 .minibar i{display:block;height:100%;background:var(--ok)}
+.jobcard.selected{border-color:var(--red);background:#fdecee}
+.jobcard{position:relative}
+.pickbox{float:left;width:28px;height:28px;border-radius:8px;border:2px solid #b7bdc7;margin:2px 12px 0 0;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700}
+.pickbox.on{background:var(--red);border-color:var(--red)}
 .empty{text-align:center;color:var(--muted);padding:40px 20px}
 .banner{background:var(--warn-bg);color:var(--warn);border-radius:12px;padding:10px 12px;font-size:14px;margin-top:12px}
 
@@ -237,7 +241,14 @@ const Store = {
 };
 
 /* ============================ state ============================ */
-const state = { view:'home', jobs:[], job:null, photos:[], pendingStep:null };
+const state = { view:'home', jobs:[], job:null, photos:[], pendingStep:null, selecting:false, selected:new Set() };
+async function deleteJobs(ids){
+  for(const id of ids){
+    for(const p of await Store.photosFor(id)) await Store.del('photos', p.id);
+    await Store.del('jobs', id);
+  }
+  state.jobs = state.jobs.filter(x=>!ids.includes(x.id));
+}
 let saveT;
 function saveJob(immediate){
   const j = state.job; if(!j) return; j.updated = nowISO();
@@ -349,7 +360,9 @@ function renderHome(){
   const settings = LS.get('fenz-settings', {});
   let list = jobs.map(j=>{
     const p = jobProgress(j); const pct = Math.round(p.done/p.total*100);
-    return `<button class="card jobcard" data-action="open" data-id="${j.id}">
+    const sel = state.selecting, on = state.selected.has(j.id);
+    return `<button class="card jobcard ${on?'selected':''}" data-action="${sel?'pick':'open'}" data-id="${j.id}">
+      ${sel?`<div class="pickbox ${on?'on':''}">${on?'✓':''}</div>`:''}
       <div class="top"><div><h3>${esc(j.callsign||'New job')}${j.station?' — '+esc(j.station):''}</h3>
       <div class="hint">${fmtDT(j.created)}${j.type?' · '+TYPES[j.type]:''}${j.rego?' · '+esc(j.rego):''}</div></div>
       <span class="badge ${j.status==='done'?'done':'open'}">${j.status==='done'?'Complete':'In progress'}</span></div>
@@ -364,9 +377,14 @@ function renderHome(){
     <button class="iconbtn" data-action="settings" aria-label="Settings">⚙︎</button></div></header>
   <div class="wrap">
     ${!Store.ok?`<div class="banner">⚠️ Storage isn't available in this view, so jobs will be lost when you close it. Install the app on your phone for normal use.</div>`:''}
-    <div class="section"><h2><span>Jobs</span><span>${jobs.length}</span></h2>${list}</div>
+    <div class="section"><h2><span>Jobs (${jobs.length})</span>
+      ${jobs.length?`<button class="linkbtn" style="padding:0;font-size:13px" data-action="${state.selecting?'selectoff':'selecton'}">${state.selecting?'Cancel':'Select / delete'}</button>`:''}</h2>
+      ${state.selecting?`<div class="row" style="margin-bottom:10px"><button class="btn small" data-action="selectall">${state.selected.size===jobs.length?'Select none':'Select all'}</button></div>`:''}
+      ${list}</div>
   </div>
-  <div class="fab"><div class="inner"><button class="btn primary big" data-action="new">＋ Start new job</button></div></div>`;
+  <div class="fab"><div class="inner">${state.selecting
+    ? `<button class="btn primary big" data-action="askbulkdelete" ${state.selected.size?'':'disabled'}>🗑 Delete ${state.selected.size} job${state.selected.size===1?'':'s'}</button>`
+    : `<button class="btn primary big" data-action="new">＋ Start new job</button>`}</div></div>`;
 }
 
 const tpath = k => k.includes('.') ? k : 'times.'+k;
@@ -526,6 +544,7 @@ function renderJob(){
       </div>
     </div>
     <datalist id="placesList">${uniq(state.jobs.flatMap(x=>[x.from,x.station])).map(v=>`<option value="${esc(v)}">`).join('')}</datalist>
+    <button class="btn ghost block" style="margin-top:24px;color:var(--red)" data-action="askdelete">🗑 Delete this job</button>
     <datalist id="installerList">${uniq(state.jobs.map(x=>x.helper&&x.helper.name)).map(v=>`<option value="${esc(v)}">`).join('')}</datalist>
     <datalist id="stationList">${uniq(state.jobs.map(x=>x.station)).map(v=>`<option value="${esc(v)}">`).join('')}</datalist>
   </div>
@@ -836,9 +855,20 @@ document.addEventListener('click', async e=>{
       modal(`<h3>Delete this job?</h3><p>${esc(jobTitle(j))} and its ${state.photos.length} photo(s) will be removed from this phone. Export it first if you need it.</p>
         <div class="row"><button class="btn" data-action="close">Cancel</button><button class="btn primary" data-action="dodelete">Delete</button></div>`); break;
     case 'dodelete': {
-      for(const p of state.photos) await Store.del('photos', p.id);
-      await Store.del('jobs', j.id); state.jobs = state.jobs.filter(x=>x.id!==j.id);
+      await deleteJobs([j.id]); state.photos=[];
       closeModal(); state.job=null; goHome(); toast('Job deleted'); break; }
+    case 'selecton': state.selecting=true; state.selected=new Set(); render(); break;
+    case 'selectoff': state.selecting=false; state.selected=new Set(); render(); break;
+    case 'selectall': state.selected = state.selected.size===state.jobs.length ? new Set() : new Set(state.jobs.map(x=>x.id)); rerender(); break;
+    case 'pick': { const id=el.dataset.id; state.selected.has(id)?state.selected.delete(id):state.selected.add(id); rerender(); break; }
+    case 'askbulkdelete': {
+      const n = state.selected.size; if(!n) break;
+      modal(`<h3>Delete ${n} job${n===1?'':'s'}?</h3><p>The selected job${n===1?'':'s'} and all ${n===1?'its':'their'} photos will be removed from this phone. This can't be undone.</p>
+        <div class="row"><button class="btn" data-action="close">Cancel</button><button class="btn primary" data-action="dobulkdelete">Delete</button></div>`); break; }
+    case 'dobulkdelete': {
+      const n = state.selected.size; busy(true,'Deleting…');
+      try{ await deleteJobs([...state.selected]); }catch(e){ toast('Delete failed', true); }
+      busy(false); state.selecting=false; state.selected=new Set(); closeModal(); render(); toast(`${n} job${n===1?'':'s'} deleted`); break; }
   }
 });
 
