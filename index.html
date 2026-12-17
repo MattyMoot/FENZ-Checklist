@@ -144,6 +144,8 @@ textarea{min-height:80px;resize:vertical}
    ===================================================================== */
 const CHECKLIST = {
   pre: [
+    {id:'sign_in', kind:'check', short:'Station sign-in',
+      title:'Locate the sign-in sheet and sign into the fire station'},
     {id:'fc_delay', kind:'check', short:'Firecomm delayed start', startsInstall:true,
       title:'Call Firecomm – place truck into 15 min delayed start',
       hint:'Starts the install timer'},
@@ -159,12 +161,12 @@ const CHECKLIST = {
       title:'Photo of battery guard'},
     {id:'bat_cable', kind:'photo', min:1, showIf:['bg','No'], short:'Battery terminal',
       title:'Run cable from main cab to battery', hint:'Take photo of the terminal connection'},
-    {id:'braces', kind:'photo', min:1, short:'Console braces', title:'Install braces to centre console'},
+    {id:'braces', kind:'photo', min:1, short:'Console braces', title:'Install braces to centre console', skipOnUpgrade:true},
     {id:'psu', kind:'photo', min:1, short:'Power supply', title:'Install power supply'},
     {id:'pdm', kind:'photo', min:1, short:'PDM', title:'Install PDM'},
     {id:'tab_bracket', kind:'photo', min:1, short:'Tablet bracket', title:'Install tablet bracket'},
     {id:'phone_reloc', kind:'photo', min:1, short:'Smartphone relocated', title:'Relocate smartphone to bracket'},
-    {id:'privacy', kind:'photo', min:1, short:'Privacy handset', title:'Relocate privacy handset'},
+    {id:'privacy', kind:'photo', min:1, short:'Privacy handset', title:'Relocate privacy handset', skipOnUpgrade:true},
     {id:'t_phone', kind:'photo', min:1, short:'Smartphone charging', title:'Test smartphone charges',
       hint:'Take photo showing the smartphone charging'},
     {id:'t_tablet', kind:'photo', min:1, short:'Tablet lead power', title:'Test power at tablet power lead',
@@ -182,6 +184,12 @@ const CHECKLIST = {
     {id:'sp_test', kind:'photo', min:1, short:'Smartphone power test',
       title:'Test power to smartphone', hint:'Take photo showing it charging'},
   ],
+  // Smartphone UPGRADE uses only these steps (instead of the smartphone list above)
+  smartphone_upgrade: [
+    {id:'spu_guard', kind:'check', optPhoto:true, short:'Phone guard', title:'Install phone guard'},
+    {id:'spu_ferrite', kind:'photo', min:1, short:'Ferrite cores', title:'Photo of the ferrite cores'},
+  ],
+  // Tablet UPGRADE uses the tablet list minus any step marked skipOnUpgrade
   post: [
     {id:'fc_k7', kind:'check', short:'Firecomm K7', endsInstall:true,
       title:'Call Firecomm – put vehicle into K7 (normal operation)',
@@ -189,6 +197,13 @@ const CHECKLIST = {
   ],
 };
 const TYPES = {tablet:'Mobility Tablet', smartphone:'Smartphone'};
+const MODES = {new:'New install', upgrade:'Upgrade'};
+function installSteps(j){
+  if(!j.type || !j.mode) return [];
+  if(j.type==='smartphone' && j.mode==='upgrade') return CHECKLIST.smartphone_upgrade;
+  return CHECKLIST[j.type].filter(s => !(j.mode==='upgrade' && s.skipOnUpgrade));
+}
+function typeLabel(j){ if(!j.type) return ''; return TYPES[j.type] + (j.mode==='upgrade' ? ' upgrade' : j.mode==='new' ? ' – new install' : ''); }
 
 /* ============================ helpers ============================ */
 const $ = s => document.querySelector(s);
@@ -264,7 +279,7 @@ function newJob(){
     id: uid(), created: nowISO(), updated: nowISO(), status:'open',
     tech: settings.tech || '',
     from: last && last.station ? last.station : '',
-    station:'', callsign:'', rego:'', type:null, ref:'',
+    station:'', callsign:'', rego:'', type:null, mode:null, ref:'',
     rental:{ rego: last ? (last.rental?.rego||'') : '', odoStart:'', odoEnd:'' },
     times:{ travelStart: nowISO(), arrival:null, installStart:null, installEnd:null },
     steps:{}, custom:[], photoCounts:{}, notes:'', coords:null,
@@ -274,11 +289,14 @@ function newJob(){
   };
 }
 function blankHelper(){ return {enabled:false, name:'', from:'', travelStart:null, sameArrival:true, arrival:null}; }
-function blankReturn(){ return {enabled:false, to:'Hotel', depart:null, myEnd:null, helperEnd:null}; }
+function blankReturn(){ return {enabled:false, to:'Hotel', depart:null, myEnd:null, helperEnd:null, dropOff:null, dropName:''}; }
+const dropsOff = j => j.ret.dropOff==null ? !!j.helper.enabled : !!j.ret.dropOff;   // defaults to on when an installer came along
+const dropName = j => j.ret.dropName || j.helper.name || 'installer';
+const retBtn = (j, n) => n.key==='ret.helperEnd' ? `Dropped off <span data-dropname>${esc(dropName(j))}</span>` : esc(n.label);
 function retNext(j){
   const r = j.ret; if(!r.enabled) return null;
   if(!r.depart) return {key:'ret.depart', label:'Leaving station now'};
-  if(j.helper.enabled && !r.helperEnd) return {key:'ret.helperEnd', label:`Dropped off ${j.helper.name||'installer'}`};
+  if(dropsOff(j) && !r.helperEnd) return {key:'ret.helperEnd', label:`Dropped off ${dropName(j)}`};
   if(!r.myEnd) return {key:'ret.myEnd', label:`Arrived at ${r.to||'destination'}`};
   return null;
 }
@@ -287,13 +305,13 @@ function travelTimer(j){ // header timer: shows the trip back while it is runnin
   if(r.enabled && r.depart && !r.myEnd) return {label:'Travel back', ms:dur(r.depart), live:true};
   return {label:'Travel', ms:dur(t.travelStart,t.arrival), live:!t.arrival};
 }
-function normalizeJob(j){ j.helper = Object.assign(blankHelper(), j.helper||{}); j.ret = Object.assign(blankReturn(), j.ret||{}); return j; }
+function normalizeJob(j){ if(j.mode===undefined) j.mode = j.type ? 'new' : null; j.helper = Object.assign(blankHelper(), j.helper||{}); j.ret = Object.assign(blankReturn(), j.ret||{}); return j; }
 function startReturn(j){ j.ret.enabled = true; if(!j.ret.depart) j.ret.depart = nowISO(); if(!j.ret.to) j.ret.to = 'Hotel'; }
 const helperArrival = j => j.helper.sameArrival ? j.times.arrival : j.helper.arrival;
 
 /* ============================ checklist logic ============================ */
 function visibleSteps(j){
-  const mid = j.type ? CHECKLIST[j.type] : [];
+  const mid = installSteps(j);
   const list = [...CHECKLIST.pre, ...mid, ...(j.custom||[]), ...CHECKLIST.post];
   return list.filter(s => !s.showIf || (j.steps[s.showIf[0]]||{}).choice === s.showIf[1]);
 }
@@ -311,26 +329,26 @@ function stepComplete(s, j){
 }
 function needsPhoto(s, j){ return s.kind==='photo' && (j.photoCounts[s.id]||0) < (s.min||1); }
 function jobProgress(j){
-  const v = visibleSteps(j); const extra = 3; // details: station, callsign, type
+  const v = visibleSteps(j); const extra = 4; // details: station, callsign, type, new/upgrade
   let done = v.filter(s=>stepComplete(s,j)).length;
-  done += (j.station?1:0) + (j.callsign?1:0) + (j.type?1:0);
+  done += (j.station?1:0) + (j.callsign?1:0) + (j.type?1:0) + (j.mode?1:0);
   return {done, total: v.length + extra};
 }
 function outstanding(j){
   const out = [];
   if(!j.callsign) out.push('Truck callsign'); if(!j.rego) out.push('Truck rego');
-  if(!j.station) out.push('Station name'); if(!j.type) out.push('Install type');
+  if(!j.station) out.push('Station name'); if(!j.type) out.push('Install type'); if(!j.mode) out.push('New install or upgrade');
   if(!j.times.arrival) out.push('Arrival time');
   if(j.helper.enabled){ if(!j.helper.name) out.push('Second installer name'); if(!j.helper.travelStart) out.push('Second installer travel start');
     if(!j.helper.sameArrival && !j.helper.arrival) out.push('Second installer arrival time'); }
   if(j.ret.enabled){ if(!j.ret.depart) out.push('Travel back: left station time'); if(!j.ret.myEnd) out.push('Travel back: arrival time');
-    if(j.helper.enabled && !j.ret.helperEnd) out.push('Travel back: installer drop-off time'); }
+    if(dropsOff(j) && !j.ret.helperEnd) out.push('Travel back: installer drop-off time'); }
   visibleSteps(j).forEach(s=>{ if(!stepComplete(s,j)) out.push(s.title + (needsPhoto(s,j)?` (photo ${j.photoCounts[s.id]||0}/${s.min||1})`:'')); });
   return out;
 }
 function findStep(id){
   const j = state.job;
-  return [...CHECKLIST.pre, ...CHECKLIST.tablet, ...CHECKLIST.smartphone, ...(j?.custom||[]), ...CHECKLIST.post].find(s=>s.id===id);
+  return [...CHECKLIST.pre, ...CHECKLIST.tablet, ...CHECKLIST.smartphone, ...CHECKLIST.smartphone_upgrade, ...(j?.custom||[]), ...CHECKLIST.post].find(s=>s.id===id);
 }
 function markStepTime(j, s){
   const st = j.steps[s.id] = j.steps[s.id] || {};
@@ -364,7 +382,7 @@ function renderHome(){
     return `<button class="card jobcard ${on?'selected':''}" data-action="${sel?'pick':'open'}" data-id="${j.id}">
       ${sel?`<div class="pickbox ${on?'on':''}">${on?'✓':''}</div>`:''}
       <div class="top"><div><h3>${esc(j.callsign||'New job')}${j.station?' — '+esc(j.station):''}</h3>
-      <div class="hint">${fmtDT(j.created)}${j.type?' · '+TYPES[j.type]:''}${j.rego?' · '+esc(j.rego):''}</div></div>
+      <div class="hint">${fmtDT(j.created)}${j.type?' · '+esc(typeLabel(j)):''}${j.rego?' · '+esc(j.rego):''}</div></div>
       <span class="badge ${j.status==='done'?'done':'open'}">${j.status==='done'?'Complete':'In progress'}</span></div>
       <div class="minibar"><i style="width:${pct}%"></i></div>
       <div class="meta">${p.done}/${p.total} items · Travel ${fmtDur(dur(j.times.travelStart, j.times.arrival))} · Install ${j.times.installStart?fmtDur(dur(j.times.installStart, j.times.installEnd)):'—'}</div>
@@ -442,7 +460,7 @@ function renderJob(){
   return `
   <header class="bar">
     <div class="bar-row"><button class="iconbtn" data-action="home" aria-label="Back">←</button>
-      <div style="flex:1;min-width:0"><h1 id="jobTitle">${esc(jobTitle(j))}</h1><div class="sub">${j.type?TYPES[j.type]:'Install type not set'} · ${p.done}/${p.total}</div></div>
+      <div style="flex:1;min-width:0"><h1 id="jobTitle">${esc(jobTitle(j))}</h1><div class="sub">${j.type?esc(typeLabel(j)):'Install type not set'} · ${p.done}/${p.total}</div></div>
       <button class="iconbtn" data-action="menu" aria-label="Job menu">⋮</button></div>
     <div class="timers">
       <div class="timer"><span id="tLabel">${travelTimer(j).label}</span><b data-live="travel">${fmtDur(travelTimer(j).ms, travelTimer(j).live)}</b></div>
@@ -495,12 +513,13 @@ function renderJob(){
       <div><label class="f">Rego</label><input type="text" data-field="rego" value="${esc(j.rego)}" autocapitalize="characters"></div></div>
       <label class="f">Install type</label>
       <div class="seg">${Object.entries(TYPES).map(([k,v])=>`<button class="${j.type===k?'on':''}" data-action="type" data-val="${k}">${v}</button>`).join('')}</div>
+      <div class="seg" style="margin-top:8px">${Object.entries(MODES).map(([k,v])=>`<button class="${j.mode===k?'on':''}" data-action="mode" data-val="${k}">${v}</button>`).join('')}</div>
     </div></div>
 
     <div class="section"><h2><span>4 · Pre-install</span></h2>${pre.map(s=>renderStep(s,j)).join('')}</div>
 
-    <div class="section"><h2><span>5 · ${j.type?TYPES[j.type]+' install':'Install'}</span></h2>
-      ${j.type ? inst.map(s=>renderStep(s,j)).join('') : `<div class="card hint">Choose the install type above to show the install steps.</div>`}
+    <div class="section"><h2><span>5 · ${j.type&&j.mode?esc(typeLabel(j)):'Install'}</span></h2>
+      ${j.type && j.mode ? inst.map(s=>renderStep(s,j)).join('') : `<div class="card hint">Choose ${!j.type?'Mobility Tablet or Smartphone':''}${!j.type&&!j.mode?', and ':''}${!j.mode?'New install or Upgrade':''} above to show the install steps.</div>`}
       ${!t.installStart?`<button class="btn ghost block" data-action="now" data-key="installStart">Start install timer now</button>`:''}
       <button class="btn ghost block" style="margin-top:8px" data-action="addcustom">＋ Add extra step to this job</button>
     </div>
@@ -510,17 +529,19 @@ function renderJob(){
     <div class="section"><h2><span>7 · Travel back (last job of day)</span></h2><div class="card">
       ${!j.ret.enabled ? `
         <button class="btn block big" data-action="startreturn">🏨 Last job — start travel back now</button>
-        <div class="hint" style="margin-top:8px">Times the drive back to the hotel${j.helper.enabled?`, including dropping off ${esc(j.helper.name||'the installer')}`:''}.</div>
+        <div class="hint" style="margin-top:8px">Times the drive back to the hotel, and dropping off another installer if you tick that option.</div>
       ` : `
         <label class="f">Going to</label>
         <div class="seg">${['Hotel','Home','Office'].map(o=>`<button class="${j.ret.to===o?'on':''}" data-action="retto" data-val="${o}">${o}</button>`).join('')}</div>
         <input type="text" style="margin-top:8px" data-field="ret.to" value="${esc(j.ret.to)}" list="placesList" placeholder="Or type a place">
+        <label class="switch" style="margin-top:12px"><input type="checkbox" data-check="ret.dropOff" ${dropsOff(j)?'checked':''}> Dropping off another installer</label>
+        ${dropsOff(j) && !j.helper.name ? `<input type="text" data-field="ret.dropName" value="${esc(j.ret.dropName)}" list="installerList" placeholder="Installer's name (optional)">` : ''}
         ${j.ret.depart ? timeField('ret.depart','Left station') : ''}
-        ${j.helper.enabled && j.ret.helperEnd ? timeField('ret.helperEnd', 'Dropped off '+esc(j.helper.name||'installer')) : ''}
+        ${dropsOff(j) && j.ret.helperEnd ? timeField('ret.helperEnd', 'Dropped off '+esc(dropName(j))) : ''}
         ${j.ret.myEnd ? timeField('ret.myEnd','Arrived at '+esc(j.ret.to||'destination')) : ''}
-        ${retNext(j) ? `<button class="btn primary block big" style="margin-top:12px" data-action="now" data-key="${retNext(j).key}">${esc(retNext(j).label)}</button>` : ''}
+        ${retNext(j) ? `<button class="btn primary block big" style="margin-top:12px" data-action="now" data-key="${retNext(j).key}">${retBtn(j, retNext(j))}</button>` : ''}
         <div class="stat" style="margin-top:10px"><span>My travel back</span><b data-live="rmine">${fmtDur(dur(j.ret.depart, j.ret.myEnd))}</b></div>
-        ${j.helper.enabled ? `<div class="stat"><span>${esc(j.helper.name||'Installer')} travel back</span><b data-live="rhelper">${fmtDur(dur(j.ret.depart, j.ret.helperEnd))}</b></div>` : ''}
+        ${dropsOff(j) ? `<div class="stat"><span><span data-dropname>${esc(dropName(j))}</span> travel back</span><b data-live="rhelper">${fmtDur(dur(j.ret.depart, j.ret.helperEnd))}</b></div>` : ''}
         <button class="linkbtn" data-action="cancelreturn">Cancel travel back</button>
       `}
     </div></div>
@@ -530,7 +551,8 @@ function renderJob(){
       ${timeField('installEnd','Install finish')}
       <div style="margin-top:12px">
         <div class="stat"><span>My travel time</span><b>${fmtDur(dur(t.travelStart,t.arrival))}${j.ret.enabled&&j.ret.depart?' + '+fmtDur(dur(j.ret.depart,j.ret.myEnd))+' back':''}</b></div>
-        ${j.helper.enabled?`<div class="stat"><span>${esc(j.helper.name||'Installer')} travel time</span><b>${fmtDur(dur(j.helper.travelStart,helperArrival(j)))}${j.ret.enabled&&j.ret.depart?' + '+fmtDur(dur(j.ret.depart,j.ret.helperEnd))+' back':''}</b></div>`:''}
+        ${j.helper.enabled?`<div class="stat"><span>${esc(j.helper.name||'Installer')} travel time</span><b>${fmtDur(dur(j.helper.travelStart,helperArrival(j)))}${j.ret.enabled&&j.ret.depart&&dropsOff(j)?' + '+fmtDur(dur(j.ret.depart,j.ret.helperEnd))+' back':''}</b></div>`
+          : (j.ret.enabled&&dropsOff(j)?`<div class="stat"><span>${esc(dropName(j))} travel back</span><b>${fmtDur(dur(j.ret.depart,j.ret.helperEnd))}</b></div>`:'')}
         <div class="stat"><span>Total install time</span><b>${t.installStart?fmtDur(dur(t.installStart,t.installEnd)):'—'}</b></div>
         <div class="stat"><span>Photos</span><b>${state.photos.length}</b></div>
       </div>
@@ -545,11 +567,11 @@ function renderJob(){
     </div>
     <datalist id="placesList">${uniq(state.jobs.flatMap(x=>[x.from,x.station])).map(v=>`<option value="${esc(v)}">`).join('')}</datalist>
     <button class="btn ghost block" style="margin-top:24px;color:var(--red)" data-action="askdelete">🗑 Delete this job</button>
-    <datalist id="installerList">${uniq(state.jobs.map(x=>x.helper&&x.helper.name)).map(v=>`<option value="${esc(v)}">`).join('')}</datalist>
+    <datalist id="installerList">${uniq(state.jobs.flatMap(x=>[x.helper&&x.helper.name, x.ret&&x.ret.dropName])).map(v=>`<option value="${esc(v)}">`).join('')}</datalist>
     <datalist id="stationList">${uniq(state.jobs.map(x=>x.station)).map(v=>`<option value="${esc(v)}">`).join('')}</datalist>
   </div>
   <div class="fab"><div class="inner">
-    ${retNext(j) && j.ret.depart ? `<button class="btn primary big" data-action="now" data-key="${retNext(j).key}">${esc(retNext(j).label)}</button>`
+    ${retNext(j) && j.ret.depart ? `<button class="btn primary big" data-action="now" data-key="${retNext(j).key}">${retBtn(j, retNext(j))}</button>`
       : done ? `<button class="btn ok big" data-action="zip">⬇ Export job</button>`
            : `<button class="btn primary big" data-action="finish">Complete job</button>`}
   </div></div>`;
@@ -644,7 +666,7 @@ function summaryText(j){
   L.push(`Technician:        ${j.tech||''}`);
   L.push(`Date:              ${fmtDate(t.travelStart||j.created)}`);
   if(j.ref) L.push(`Reference:         ${j.ref}`);
-  L.push(`Install type:      ${j.type?TYPES[j.type]:'-'}`);
+  L.push(`Install type:      ${j.type?typeLabel(j):'-'}`);
   L.push(`Truck callsign:    ${j.callsign}`);
   L.push(`Truck rego:        ${j.rego}`);
   L.push(`Station:           ${j.station}`,'');
@@ -668,7 +690,8 @@ function summaryText(j){
   if(j.ret.enabled){
     L.push('TRAVEL BACK (last job of day)');
     L.push(`Left station:      ${fmtDT(j.ret.depart)}`);
-    if(j.helper.enabled){
+    if(dropsOff(j)){
+      L.push(`Installer:         ${dropName(j)}`);
       L.push(`Installer dropped: ${fmtDT(j.ret.helperEnd)}`);
       L.push(`Installer travel back: ${fmtDur(dur(j.ret.depart, j.ret.helperEnd))}`);
     }
@@ -779,7 +802,7 @@ document.addEventListener('click', async e=>{
     case 'close': closeModal(); break;
     case 'now': { const k=tpath(el.dataset.key); setPath(j, k, nowISO()); saveJob(true); rerender();
       if(k==='ret.myEnd') toast('Travel back ' + fmtDur(dur(j.ret.depart, j.ret.myEnd)));
-      if(k==='ret.helperEnd') toast((j.helper.name||'Installer') + ' dropped off — ' + fmtDur(dur(j.ret.depart, j.ret.helperEnd)));
+      if(k==='ret.helperEnd') toast(dropName(j) + ' dropped off — ' + fmtDur(dur(j.ret.depart, j.ret.helperEnd)));
       if(k==='times.arrival') toast('Arrived — travel time ' + fmtDur(dur(j.times.travelStart,j.times.arrival)));
       break; }
     case 'type': {
@@ -789,6 +812,7 @@ document.addEventListener('click', async e=>{
       } else { j.type = el.dataset.val; saveJob(true); rerender(); }
       break; }
     case 'settype': j.type = el.dataset.val; closeModal(); saveJob(true); rerender(); break;
+    case 'mode': j.mode = el.dataset.val; saveJob(true); rerender(); break;
     case 'toggle': { const s=findStep(el.dataset.step); const st=j.steps[s.id]=j.steps[s.id]||{}; st.done=!st.done; markStepTime(j,s); saveJob(true); rerender(); break; }
     case 'choice': { const s=findStep(el.dataset.step); const st=j.steps[s.id]=j.steps[s.id]||{}; st.choice=el.dataset.val; markStepTime(j,s); saveJob(true); rerender(); break; }
     case 'photo': { state.pendingStep = el.dataset.step; $(el.dataset.src==='camera'?'#pickCamera':'#pickGallery').click(); break; }
@@ -876,6 +900,7 @@ function setPath(obj, path, val){ const k=path.split('.'); let o=obj; while(k.le
 document.addEventListener('input', e=>{
   const el=e.target; const j=state.job; if(!j) return;
   if(el.dataset.field){ setPath(j, el.dataset.field, el.value); saveJob();
+    if(el.dataset.field==='ret.dropName') document.querySelectorAll('[data-dropname]').forEach(e=>e.textContent=dropName(j));
     if(['callsign','station'].includes(el.dataset.field)){ const t=$('#jobTitle'); if(t) t.textContent=jobTitle(j); }
     if(el.dataset.field.startsWith('rental.odo')){ const km=(j.rental.odoStart!==''&&j.rental.odoEnd!=='')?Number(j.rental.odoEnd)-Number(j.rental.odoStart):null; const o=$('#kmOut'); if(o) o.textContent = km!=null?`Distance: ${km} km`:''; }
   }
