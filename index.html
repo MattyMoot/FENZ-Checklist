@@ -346,8 +346,8 @@ function outstanding(j){
   visibleSteps(j).forEach(s=>{ if(!stepComplete(s,j)) out.push(s.title + (needsPhoto(s,j)?` (photo ${j.photoCounts[s.id]||0}/${s.min||1})`:'')); });
   return out;
 }
-function findStep(id){
-  const j = state.job;
+function findStep(id, job){
+  const j = job || state.job;
   return [...CHECKLIST.pre, ...CHECKLIST.tablet, ...CHECKLIST.smartphone, ...CHECKLIST.smartphone_upgrade, ...(j?.custom||[]), ...CHECKLIST.post].find(s=>s.id===id);
 }
 function markStepTime(j, s){
@@ -396,12 +396,13 @@ function renderHome(){
   <div class="wrap">
     ${!Store.ok?`<div class="banner">⚠️ Storage isn't available in this view, so jobs will be lost when you close it. Install the app on your phone for normal use.</div>`:''}
     <div class="section"><h2><span>Jobs (${jobs.length})</span>
-      ${jobs.length?`<button class="linkbtn" style="padding:0;font-size:13px" data-action="${state.selecting?'selectoff':'selecton'}">${state.selecting?'Cancel':'Select / delete'}</button>`:''}</h2>
+      ${jobs.length?`<button class="linkbtn" style="padding:0;font-size:13px" data-action="${state.selecting?'selectoff':'selecton'}">${state.selecting?'Cancel':'Select / export / delete'}</button>`:''}</h2>
       ${state.selecting?`<div class="row" style="margin-bottom:10px"><button class="btn small" data-action="selectall">${state.selected.size===jobs.length?'Select none':'Select all'}</button></div>`:''}
       ${list}</div>
   </div>
   <div class="fab"><div class="inner">${state.selecting
-    ? `<button class="btn primary big" data-action="askbulkdelete" ${state.selected.size?'':'disabled'}>🗑 Delete ${state.selected.size} job${state.selected.size===1?'':'s'}</button>`
+    ? `<button class="btn ok big" data-action="bulkexport" ${state.selected.size?'':'disabled'}>⬇ Export ${state.selected.size}</button>
+       <button class="btn primary big" data-action="askbulkdelete" ${state.selected.size?'':'disabled'}>🗑 Delete ${state.selected.size}</button>`
     : `<button class="btn primary big" data-action="new">＋ Start new job</button>`}</div></div>`;
 }
 
@@ -742,18 +743,53 @@ async function makeZip(files){
 }
 function exportName(j){ return `FENZ_${safeName(j.callsign)}_${safeName(j.station)}_${(j.times.travelStart||j.created).slice(0,10)}`; }
 async function buildZip(j){
-  const base = exportName(j); const enc = new TextEncoder();
+  const base = exportName(j);
+  return {blob: await makeZip(jobFiles(j, state.photos, base)), name: base+'.zip'};
+}
+function jobFiles(j, jobPhotos, base){
+  const enc = new TextEncoder();
   const files = [{name:`${base}/summary.txt`, data:enc.encode(summaryText(j))}];
   const order = visibleSteps(j).map(s=>s.id);
-  const photos = [...state.photos].sort((a,b)=> (order.indexOf(a.stepId)-order.indexOf(b.stepId)) || a.takenAt.localeCompare(b.takenAt));
+  const photos = [...jobPhotos].sort((a,b)=> (order.indexOf(a.stepId)-order.indexOf(b.stepId)) || a.takenAt.localeCompare(b.takenAt));
   const per = {};
   photos.forEach(p=>{
-    const s = findStep(p.stepId); const idx = order.indexOf(p.stepId); per[p.stepId]=(per[p.stepId]||0)+1;
+    const s = findStep(p.stepId, j); const idx = order.indexOf(p.stepId); per[p.stepId]=(per[p.stepId]||0)+1;
     const nn = pad(idx>=0?idx+1:99);
     files.push({name:`${base}/photos/${nn}_${safeName(s?(s.short||s.title):p.stepId)}_${per[p.stepId]}.jpg`, data:p.blob});
   });
   const meta = JSON.parse(JSON.stringify(j)); files.push({name:`${base}/job.json`, data:enc.encode(JSON.stringify(meta,null,2))});
-  return {blob: await makeZip(files), name: base+'.zip'};
+  return files;
+}
+const hrs = ms => ms==null ? '' : (ms/3600000).toFixed(2);
+function csvRow(a){ return a.map(v=>{ v = v==null ? '' : String(v); return /[",\n]/.test(v) ? '"'+v.replace(/"/g,'""')+'"' : v; }).join(','); }
+function jobsCSV(jobs){
+  const head = ['Date','Technician','Callsign','Rego','Station','Install type','Status','Reference',
+    'Start location','Travel start','Arrival','Travel (h)','Install start','Install finish','Install (h)',
+    'Second installer','Installer start location','Installer travel start','Installer arrival','Installer travel (h)',
+    'Travel back to','Left station','Installer dropped off','Installer travel back (h)','Arrived back','My travel back (h)',
+    'Rental rego','Odo start','Odo at station','Km','Photos','Outstanding items','Notes'];
+  const rows = jobs.map(j=>{
+    const t=j.times, r=j.ret, h=j.helper;
+    const km = (j.rental.odoStart!=='' && j.rental.odoEnd!=='') ? Number(j.rental.odoEnd)-Number(j.rental.odoStart) : '';
+    const drop = r.enabled && dropsOff(j);
+    return csvRow([fmtDate(t.travelStart||j.created), j.tech, j.callsign, j.rego, j.station, typeLabel(j), j.status==='done'?'Complete':'In progress', j.ref,
+      j.from, fmtDT(t.travelStart), fmtDT(t.arrival), hrs(t.arrival?dur(t.travelStart,t.arrival):null), fmtDT(t.installStart), fmtDT(t.installEnd), hrs(t.installStart&&t.installEnd?dur(t.installStart,t.installEnd):null),
+      h.enabled?h.name:'', h.enabled?h.from:'', h.enabled?fmtDT(h.travelStart):'', h.enabled?fmtDT(helperArrival(j)):'', h.enabled&&h.travelStart&&helperArrival(j)?hrs(dur(h.travelStart,helperArrival(j))):'',
+      r.enabled?r.to:'', r.enabled?fmtDT(r.depart):'', drop?fmtDT(r.helperEnd):'', drop&&r.depart&&r.helperEnd?hrs(dur(r.depart,r.helperEnd)):'', r.enabled?fmtDT(r.myEnd):'', r.enabled&&r.depart&&r.myEnd?hrs(dur(r.depart,r.myEnd)):'',
+      j.rental.rego, j.rental.odoStart, j.rental.odoEnd, km, Object.values(j.photoCounts||{}).reduce((a,b)=>a+b,0), outstanding(j).length, j.notes]);
+  });
+  return '\ufeff' + [csvRow(head), ...rows].join('\r\n');
+}
+async function buildBulkZip(ids){
+  const jobs = state.jobs.filter(j=>ids.includes(j.id)).sort((a,b)=>(a.times.travelStart||a.created).localeCompare(b.times.travelStart||b.created));
+  const files = []; const used = new Set();
+  for(const j of jobs){
+    let base = exportName(j), n = 2; while(used.has(base)) base = exportName(j)+'_'+(n++); used.add(base);
+    files.push(...jobFiles(j, await Store.photosFor(j.id), base));
+  }
+  files.unshift({name:'Installs_summary.csv', data:new TextEncoder().encode(jobsCSV(jobs))});
+  const d1 = (jobs[0].times.travelStart||jobs[0].created).slice(0,10), d2 = (jobs[jobs.length-1].times.travelStart||jobs[jobs.length-1].created).slice(0,10);
+  return {blob: await makeZip(files), name:`FENZ_Installs_${jobs.length}jobs_${d1}${d2!==d1?'_to_'+d2:''}.zip`};
 }
 function canShareFiles(){
   try{ return window.top===window && !!navigator.canShare && navigator.canShare({files:[new File(['x'],'x.txt',{type:'text/plain'})]}); }catch(e){ return false; }
@@ -885,6 +921,24 @@ document.addEventListener('click', async e=>{
     case 'selectoff': state.selecting=false; state.selected=new Set(); render(); break;
     case 'selectall': state.selected = state.selected.size===state.jobs.length ? new Set() : new Set(state.jobs.map(x=>x.id)); rerender(); break;
     case 'pick': { const id=el.dataset.id; state.selected.has(id)?state.selected.delete(id):state.selected.add(id); rerender(); break; }
+    case 'bulkexport': {
+      const ids=[...state.selected]; if(!ids.length) break;
+      busy(true, `Building ZIP of ${ids.length} job${ids.length===1?'':'s'}…`);
+      try{ state.bulkZip = await buildBulkZip(ids); }catch(err){ console.error(err); busy(false); toast('Export failed', true); break; }
+      busy(false);
+      const mb = (state.bulkZip.blob.size/1048576).toFixed(1);
+      modal(`<h3>Export ${ids.length} job${ids.length===1?'':'s'}</h3>
+        <p>One ZIP (${mb} MB) with a folder per job — summary, photos and data — plus <b>Installs_summary.csv</b> listing every job's times in one sheet.</p>
+        ${canShareFiles()?`<button class="btn block" data-action="bulkshare">↗ Share</button>`:''}
+        <button class="btn ok block" style="margin-top:8px" data-action="bulkdownload">⬇ Download ZIP</button>
+        <button class="btn ghost block" style="margin-top:8px" data-action="close">Cancel</button>`);
+      break; }
+    case 'bulkdownload': { const z=state.bulkZip; if(!z) break; closeModal(); await downloadBlob(z.blob, z.name); break; }
+    case 'bulkshare': {
+      const z=state.bulkZip; if(!z) break;
+      try{ await navigator.share({files:[new File([z.blob], z.name, {type:'application/zip'})], title:z.name}); closeModal(); }
+      catch(err){ if(err && err.name!=='AbortError') toast('Share failed — use Download instead', true); }
+      break; }
     case 'askbulkdelete': {
       const n = state.selected.size; if(!n) break;
       modal(`<h3>Delete ${n} job${n===1?'':'s'}?</h3><p>The selected job${n===1?'':'s'} and all ${n===1?'its':'their'} photos will be removed from this phone. This can't be undone.</p>
